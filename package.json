@@ -1,0 +1,9 @@
+{
+  "name": "singbox-ws-node",
+  "private": true,
+  "scripts": { "start": "bash start.sh" }
+}
+
+
+
+
