@@ -26,6 +26,17 @@ fi
 UUID="${UUID:-00000000-0000-0000-0000-000000000000}"
 PORT="${PORT:-8080}"
 
+UUIDS_RAW="${UUIDS:-$UUID}"
+USERS_JSON=""
+IFS=',' read -ra ARR <<< "$UUIDS_RAW"
+for u in "${ARR[@]}"; do
+  u="$(echo "$u" | tr -d '[:space:]')"
+  [ -z "$u" ] && continue
+  [ -n "$USERS_JSON" ] && USERS_JSON="${USERS_JSON},"
+  USERS_JSON="${USERS_JSON}{\"uuid\": \"${u}\"}"
+done
+[ -z "$USERS_JSON" ] && USERS_JSON="{\"uuid\": \"${UUID}\"}"
+
 cat > config.json <<EOF
 {
   "log": {
@@ -37,9 +48,7 @@ cat > config.json <<EOF
       "listen": "0.0.0.0",
       "listen_port": $PORT,
       "users": [
-        {
-          "uuid": "$UUID"
-        }
+        ${USERS_JSON}
       ],
       "transport": {
         "type": "ws",
@@ -56,4 +65,3 @@ cat > config.json <<EOF
 EOF
 
 exec ./sing-box run -c config.json
-
