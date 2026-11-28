@@ -5,22 +5,33 @@ Fleet metering shim: sits in front of sing-box (VLESS + WebSocket).
 - Listens on $PORT (the public port the platform routes to).
 - For WebSocket upgrades: relays the handshake to sing-box on
   127.0.0.1:$UPSTREAM_PORT, then sniffs ONLY the first client->server
-  WebSocket frame(s) to extract the VLESS UUID (version byte + 16 bytes).
-  After that it is a dumb byte pipe that counts up/down bytes per UUID.
+  WebSocket frame(s) to parse the VLESS header: the user UUID and the
+  target address (domain or IP literal from the header; the port is
+  parsed over but never recorded). After that it is a dumb byte pipe
+  that counts up/down bytes per UUID and per (UUID, target host).
   No byte is ever modified.
 - Non-WebSocket requests get a plain "200 ok" (platform health checks).
 - Every $REPORT_INTERVAL seconds (default 300) it POSTs per-UUID deltas
-  to $REPORT_URL as JSON: {"node":..., "ts":..., "buckets":[{"uuid","up","down"}]}.
+  to $REPORT_URL as JSON: {"node":..., "ts":..., "boot":..., "seq":...,
+  "buckets":[{"uuid","up","down"}],
+  "flows":[{"uuid","host","up","down","conns"}]}   (protocol v2;
+  "flows" is the per-destination breakdown of the same bytes; older
+  collectors ignore the unknown field, so the shim can deploy first).
   Counters only advance past a bucket once the POST succeeds; failed
   reports are kept in memory AND persisted to $SPOOL_FILE, and are
   re-sent on the next round / after a restart. Nothing is dropped.
 - UUIDs not in the allowlist ($UUIDS / $UUID env, same vars sing-box
   uses) are relayed (sing-box will reject them) but never counted.
 
+Privacy scope: destination accounting stops at the domain/IP level of
+the VLESS target. Full URLs, paths, page titles and search terms are
+inside TLS and are never visible to (or recorded by) this shim.
+
 Pure standard library. Typical RSS ~15 MB.
 """
 
 import asyncio
+import ipaddress
 import json
 import os
 import sys
@@ -60,27 +71,59 @@ ALLOWLIST = build_allowlist()
 
 # uuid -> [up, down] not yet acknowledged by the collector
 pending = {}
+# (uuid, host) -> [up, down, conns] not yet acknowledged (protocol v2)
+pending_flows = {}
 pending_lock = asyncio.Lock()
+
+# Per-report destination cap: keep the largest hosts, fold the tail
+# into "_other_" so a port-scan/DNS-noise day cannot blow up memory
+# or the report payload.
+FLOWS_HOST_CAP = 200
+OTHER_HOST = "_other_"
 
 
 def spool_save():
     try:
         tmp = SPOOL_FILE + ".tmp"
         with open(tmp, "w") as f:
-            json.dump(pending, f)
+            json.dump(
+                {
+                    "buckets": pending,
+                    "flows": [
+                        [u, h, v[0], v[1], v[2]]
+                        for (u, h), v in pending_flows.items()
+                    ],
+                },
+                f,
+            )
         os.replace(tmp, SPOOL_FILE)
     except OSError:
         pass
 
 
 def spool_load():
-    global pending
+    global pending, pending_flows
     try:
         with open(SPOOL_FILE) as f:
             data = json.load(f)
-        pending = {str(k): [int(v[0]), int(v[1])] for k, v in data.items()}
     except Exception:
-        pending = {}
+        pending, pending_flows = {}, {}
+        return
+    try:
+        if isinstance(data, dict) and "buckets" in data:
+            # v2 spool format
+            pending = {
+                str(k): [int(v[0]), int(v[1])] for k, v in data["buckets"].items()
+            }
+            pending_flows = {}
+            for u, h, up, down, conns in data.get("flows", []):
+                pending_flows[(str(u), str(h))] = [int(up), int(down), int(conns)]
+        else:
+            # legacy v1 spool: flat {uuid: [up, down]}
+            pending = {str(k): [int(v[0]), int(v[1])] for k, v in data.items()}
+            pending_flows = {}
+    except Exception:
+        pending, pending_flows = {}, {}
 
 
 async def add_traffic(user_uuid, up, down):
@@ -90,6 +133,20 @@ async def add_traffic(user_uuid, up, down):
         cur = pending.setdefault(user_uuid, [0, 0])
         cur[0] += up
         cur[1] += down
+        spool_save()
+
+
+async def add_flow(user_uuid, host, up, down):
+    # One closed connection's bytes attributed to its VLESS target host.
+    # conns counts even zero-byte connections (failed handshakes still
+    # show intent); bytes may legitimately be 0.
+    if user_uuid is None or not host:
+        return
+    async with pending_lock:
+        cur = pending_flows.setdefault((user_uuid, host), [0, 0, 0])
+        cur[0] += up
+        cur[1] += down
+        cur[2] += 1
         spool_save()
 
 
@@ -111,19 +168,49 @@ def post_report(payload):
         return 200 <= resp.status < 300
 
 
+def build_flows_list(flows_snapshot):
+    """Flatten {(uuid, host): [up, down, conns]} into the wire list,
+    capping distinct hosts at FLOWS_HOST_CAP (largest by bytes kept,
+    the tail folded into one "_other_" entry per uuid)."""
+    if len(flows_snapshot) <= FLOWS_HOST_CAP:
+        items = list(flows_snapshot.items())
+    else:
+        ranked = sorted(
+            flows_snapshot.items(), key=lambda kv: kv[1][0] + kv[1][1], reverse=True
+        )
+        items = ranked[:FLOWS_HOST_CAP]
+        folded = {}
+        for (u, _h), v in ranked[FLOWS_HOST_CAP:]:
+            o = folded.setdefault(u, [0, 0, 0])
+            o[0] += v[0]
+            o[1] += v[1]
+            o[2] += v[2]
+        items += [((u, OTHER_HOST), v) for u, v in folded.items()]
+    return [
+        {"uuid": u, "host": h, "up": v[0], "down": v[1], "conns": v[2]}
+        for (u, h), v in items
+    ]
+
+
 async def reporter():
     if not REPORT_URL:
         print("[shim] REPORT_URL not set; reporting disabled", flush=True)
         return
     seq = 0
-    queued = None  # (payload, snapshot) built but not yet acknowledged;
-    # retried verbatim (same boot+seq) so the collector can dedup it.
+    queued = None  # (payload, snapshot, flows_snapshot) built but not yet
+    # acknowledged; retried verbatim (same boot+seq) so the collector
+    # can dedup it.
     while True:
         await asyncio.sleep(REPORT_INTERVAL)
         if queued is None:
             async with pending_lock:
                 snapshot = {k: list(v) for k, v in pending.items() if v[0] or v[1]}
-            if not snapshot:
+                flows_snapshot = {
+                    k: list(v)
+                    for k, v in pending_flows.items()
+                    if v[0] or v[1] or v[2]
+                }
+            if not snapshot and not flows_snapshot:
                 continue
             seq += 1
             payload = {
@@ -136,8 +223,10 @@ async def reporter():
                     for k, v in snapshot.items()
                 ],
             }
-            queued = (payload, snapshot)
-        payload, snapshot = queued
+            if flows_snapshot:
+                payload["flows"] = build_flows_list(flows_snapshot)
+            queued = (payload, snapshot, flows_snapshot)
+        payload, snapshot, flows_snapshot = queued
         try:
             ok = await asyncio.get_running_loop().run_in_executor(
                 None, post_report, payload
@@ -153,19 +242,43 @@ async def reporter():
                         pending[k][1] -= v[1]
                         if pending[k][0] <= 0 and pending[k][1] <= 0:
                             del pending[k]
+                for k, v in flows_snapshot.items():
+                    if k in pending_flows:
+                        cur = pending_flows[k]
+                        cur[0] -= v[0]
+                        cur[1] -= v[1]
+                        cur[2] -= v[2]
+                        if cur[0] <= 0 and cur[1] <= 0 and cur[2] <= 0:
+                            del pending_flows[k]
                 spool_save()
-            print(f"[shim] reported {len(snapshot)} bucket(s)", flush=True)
+            print(
+                f"[shim] reported {len(snapshot)} bucket(s), "
+                f"{len(flows_snapshot)} flow(s)",
+                flush=True,
+            )
             queued = None
 
 
 class VlessSniffer:
     """Incrementally parse client->server WS frames until the VLESS
-    header's UUID (payload bytes 1..17) is known. Feed raw stream bytes;
-    parsing stops as soon as the UUID is resolved."""
+    request header is fully parsed. Feed raw stream bytes; parsing
+    stops as soon as both the user UUID and the target host are known
+    (or the header proves unparseable).
+
+    VLESS request header layout (payload of the first data frame(s)):
+        version(1) | uuid(16) | addonsLen(1) | addons(n) |
+        command(1: 1=TCP, 2=UDP) | port(2, big-endian) |
+        addrType(1: 1=IPv4, 2=domain, 3=IPv6) | address(...)
+    The port is stepped over but deliberately never stored."""
+
+    # A real header is < 300 bytes even with addons; anything larger is
+    # not a parseable header -- stop buffering rather than grow forever.
+    MAX_HEADER = 4096
 
     def __init__(self):
         self.done = False
         self.uuid = None
+        self.host = None
         self._buf = bytearray()
         self._payload = bytearray()
         self._state = "header"  # header -> extlen -> mask -> payload
@@ -174,6 +287,53 @@ class VlessSniffer:
         self._mask_pos = 0
         self._payload_left = 0
         self._is_data = False
+        self._masked = False
+
+    def _parse_header(self):
+        """Try to extract uuid + target host from the accumulated
+        payload. Returns True when parsing is finished (successfully
+        or not), False when more payload bytes are needed."""
+        p = self._payload
+        # version(1) + uuid(16) + addonsLen(1)
+        if len(p) < 18:
+            return False
+        raw = bytes(p[1:17])
+        try:
+            found = str(uuidlib.UUID(bytes=raw)).lower()
+        except ValueError:
+            found = None
+        if found and (not ALLOWLIST or found in ALLOWLIST):
+            self.uuid = found
+        i = 17
+        addons = p[i]
+        i += 1 + addons
+        # command(1) + port(2) + addrType(1); command/port not recorded
+        if len(p) < i + 4:
+            return False
+        i += 3  # step over command + port
+        atype = p[i]
+        i += 1
+        host = None
+        if atype == 1:  # IPv4
+            if len(p) < i + 4:
+                return False
+            host = ".".join(str(b) for b in p[i : i + 4])
+        elif atype == 3:  # IPv6
+            if len(p) < i + 16:
+                return False
+            host = str(ipaddress.IPv6Address(bytes(p[i : i + 16])))
+        elif atype == 2:  # domain
+            if len(p) < i + 1:
+                return False
+            dlen = p[i]
+            i += 1
+            if len(p) < i + dlen:
+                return False
+            host = bytes(p[i : i + dlen]).decode("utf-8", "replace").strip().lower()
+        # unknown atype: give up on the host, uuid (if any) still counts
+        if host:
+            self.host = host
+        return True
 
     def feed(self, data):
         if self.done:
@@ -227,14 +387,10 @@ class VlessSniffer:
                         )
                     self._mask_pos += take
                     self._payload += chunk
-                    if len(self._payload) >= 17:
-                        raw = bytes(self._payload[1:17])
-                        try:
-                            found = str(uuidlib.UUID(bytes=raw)).lower()
-                        except ValueError:
-                            found = None
-                        if found and (not ALLOWLIST or found in ALLOWLIST):
-                            self.uuid = found
+                    if self._parse_header():
+                        self.done = True
+                        return
+                    if len(self._payload) > self.MAX_HEADER:
                         self.done = True
                         return
                 else:
@@ -355,8 +511,10 @@ async def _splice_counted(reader, writer, up_reader, up_writer):
         await asyncio.gather(t1, t2, return_exceptions=True)
     except Exception:
         pass
-    dbg("conn closed uuid=", sniffer.uuid, "up=", counters["up"], "down=", counters["down"])
+    dbg("conn closed uuid=", sniffer.uuid, "host=", sniffer.host, "up=", counters["up"], "down=", counters["down"])
     await add_traffic(sniffer.uuid, counters["up"], counters["down"])
+    if sniffer.host:
+        await add_flow(sniffer.uuid, sniffer.host, counters["up"], counters["down"])
 
 
 async def main():
