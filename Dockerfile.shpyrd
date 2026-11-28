@@ -1,0 +1,2 @@
+FROM ghcr.io/gmfzl2603/ws-node:latest
+USER 1000
