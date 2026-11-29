@@ -17,6 +17,12 @@
 
 UUID="${UUID:-00000000-0000-0000-0000-000000000000}"
 UUIDS_RAW="${UUIDS:-$UUID}"
+# Ghaymah's Git-deploy flow drops the UUIDS env var set in its console, so
+# its deployment (identified by its shared UUID) takes its multi-user list
+# from here instead of the UUIDS env var.
+if [ "$UUID" = "2fefc5b9-dd02-4c0c-a18c-906e7d51f910" ]; then
+  UUIDS_RAW="2fefc5b9-dd02-4c0c-a18c-906e7d51f910,885b1ffa-7c70-4ebe-8063-b01d8b77e281,538af1dd-2080-4fae-9229-460faf4bf593,e485f87b-c9d3-4812-a172-d964c8301671"
+fi
 USERS=""
 OLDIFS="$IFS"
 IFS=','
