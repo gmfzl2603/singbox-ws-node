@@ -23,6 +23,13 @@ UUIDS_RAW="${UUIDS:-$UUID}"
 if [ "$UUID" = "2fefc5b9-dd02-4c0c-a18c-906e7d51f910" ]; then
   UUIDS_RAW="2fefc5b9-dd02-4c0c-a18c-906e7d51f910,885b1ffa-7c70-4ebe-8063-b01d8b77e281,538af1dd-2080-4fae-9229-460faf4bf593,e485f87b-c9d3-4812-a172-d964c8301671"
 fi
+# Hand the final list to the shim: its metering allowlist reads UUIDS/UUID
+# from its own environment, so a node whose list came from the code fallback
+# above (or whose console never set UUIDS) would otherwise meter only the
+# shared key. A console-set UUIDS passes through unchanged, since UUIDS_RAW
+# already defaults to it.
+UUIDS="$UUIDS_RAW"
+export UUIDS
 USERS=""
 OLDIFS="$IFS"
 IFS=','
