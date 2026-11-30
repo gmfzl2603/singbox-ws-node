@@ -31,11 +31,16 @@ Pure standard library. Typical RSS ~15 MB.
 """
 
 import asyncio
+import http.client
 import ipaddress
 import json
 import os
+import socket
+import ssl
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid as uuidlib
 
@@ -152,20 +157,94 @@ async def add_flow(user_uuid, host, up, down):
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+# Some platforms hand the container a resolver that returns wrong answers
+# for the collector host (observed on AletCloud: the shim's direct lookup
+# landed on a server presenting a mismatched certificate, so every report
+# died with CERTIFICATE_VERIFY_FAILED while the same host verified fine
+# through the node's own egress). Fallback for exactly that case: resolve
+# the collector via DNS-over-HTTPS (IP-literal endpoints, so no local DNS
+# is involved), connect to a returned address directly, and keep full
+# TLS verification against the original hostname (SNI + cert check).
+_DOH_ENDPOINTS = (
+    "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/resolve",
+)
+
+
+def _doh_resolve(host):
+    for base in _DOH_ENDPOINTS:
+        try:
+            q = urllib.parse.urlencode({"name": host, "type": "A"})
+            req = urllib.request.Request(
+                f"{base}?{q}", headers={"Accept": "application/dns-json"}
+            )
+            with _OPENER.open(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode())
+            ips = [
+                a["data"]
+                for a in data.get("Answer", [])
+                if a.get("type") == 1
+                and isinstance(a.get("data"), str)
+                and a["data"].replace(".", "").isdigit()
+            ]
+            if ips:
+                return ips
+        except Exception:
+            continue
+    return []
+
+
+def _post_via_doh(body, headers):
+    parts = urllib.parse.urlsplit(REPORT_URL)
+    host = parts.hostname
+    port = parts.port or 443
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    ctx = ssl.create_default_context()
+    last_err = None
+    for ip in _doh_resolve(host):
+        try:
+            raw = socket.create_connection((ip, port), timeout=15)
+            tls = ctx.wrap_socket(raw, server_hostname=host)
+            conn = http.client.HTTPConnection(host, port, timeout=15)
+            conn.sock = tls
+            conn.request("POST", path, body=body, headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            return 200 <= resp.status < 300
+        except Exception as e:  # try the next resolved address
+            last_err = e
+            continue
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"DoH resolution returned no addresses for {host}")
+
 
 def post_report(payload):
     headers = {"Content-Type": "application/json"}
     if REPORT_TOKEN:
         headers["x-report-token"] = REPORT_TOKEN
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(
         REPORT_URL,
-        data=json.dumps(payload).encode(),
+        data=body,
         headers=headers,
         method="POST",
     )
     # Never route collector traffic through http_proxy env proxies.
-    with _OPENER.open(req, timeout=15) as resp:
-        return 200 <= resp.status < 300
+    try:
+        with _OPENER.open(req, timeout=15) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.URLError as e:
+        if not isinstance(e.reason, ssl.SSLError):
+            raise
+        print(
+            "[shim] report TLS failed via system DNS; retrying via DoH",
+            flush=True,
+        )
+        return _post_via_doh(body, headers)
 
 
 def build_flows_list(flows_snapshot):
